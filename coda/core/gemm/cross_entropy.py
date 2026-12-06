@@ -4,6 +4,7 @@ import cutlass.cute as cute
 from einops import rearrange, repeat
 from quack.gemm_config import GemmConfig
 from quack.epilogue.math import pexp2
+from quack.epilogue.scaled_exp import MaxLog2, _max_prepass
 from quack.epilogue.frontend import EpiMod, gemm_epilogue
 from quack.operand_transform import a_transform, transform_a_operand
 from quack.epilogue.ops import (
@@ -15,6 +16,7 @@ from quack.epilogue.ops import (
     TileLoad,
 )
 
+from coda.core.ops.constants import LOG2_E
 from coda.core.gemm.functional import _sum_reduce_compiled
 from coda.core.gemm.epilogues import EpiOut, EpiValue, rstd_epi
 from coda.core.gemm.gemm_interface import (
@@ -22,6 +24,10 @@ from coda.core.gemm.gemm_interface import (
     epilogue_launch,
     epilogue_autotune,
 )
+
+
+_max_log2_op = MaxLog2("max_log2")
+_target_index_op = ColVecLoad("target")
 
 
 @gemm_epilogue(
@@ -38,4 +44,4 @@ def scaled_exp_off_target_epi(
     acc: EpiValue,
     max_log2: EpiValue,
 ) -> EpiOut:
-    scaled = pexp2(acc * LOG2E - max_log2)
+    scaled = pexp2(acc * LOG2_E - max_log2)
