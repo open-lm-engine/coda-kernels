@@ -39,7 +39,7 @@ _target_index_op = ColVecLoad("target")
     },
     prepass=_max_prepass,
     prepass_outs=("max_log2",),
-    reduces={"off_target": ColVecReduce("off_target")},
+    reduces={"off_target_sum_exp": ColVecReduce("off_target_sum_exp")},
     outs={"target_logit": ColVecSelect("target_logit", idx_op=_target_index_op)},
     extra_ops=(_max_log2_op.out("max_log2_out"), _target_index_op),
 )
@@ -50,5 +50,5 @@ def scaled_exp_off_target_epi(
     target_column: EpiValue,
 ) -> EpiOut:
     scaled = pexp2(acc * LOG2_E - max_log2)
-    kept = cutlass.select_(column == target_column, cute.Float32(0.0), cute.Float32(1.0))
-    return {"D": scaled, "off_target": scaled * kept, "target_logit": acc}
+    off_target_mask = cutlass.select_(column == target_column, cute.Float32(0.0), cute.Float32(1.0))
+    return {"D": scaled, "off_target_sum_exp": scaled * off_target_mask, "target_logit": acc}
