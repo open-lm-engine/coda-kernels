@@ -1,4 +1,5 @@
 import torch
+import cutlass
 import dataclasses
 import cutlass.cute as cute
 from einops import rearrange, repeat
@@ -33,6 +34,8 @@ _target_index_op = ColVecLoad("target")
 @gemm_epilogue(
     ops={
         "max_log2": _max_log2_op,
+        "column": RowVecLoad("column"),
+        "target_column": ColVecLoad("target_column"),
     },
     prepass=_max_prepass,
     prepass_outs=("max_log2",),
@@ -43,5 +46,9 @@ _target_index_op = ColVecLoad("target")
 def scaled_exp_off_target_epi(
     acc: EpiValue,
     max_log2: EpiValue,
+    column: EpiValue,
+    target_column: EpiValue,
 ) -> EpiOut:
     scaled = pexp2(acc * LOG2_E - max_log2)
+    kept = cutlass.select_(column == target_column, cute.Float32(0.0), cute.Float32(1.0))
+    return {"D": scaled, "off_target": scaled * kept, "target_logit": acc}
