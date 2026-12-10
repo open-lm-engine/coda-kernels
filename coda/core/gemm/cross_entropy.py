@@ -27,6 +27,8 @@ from coda.core.gemm.gemm_interface import (
     epilogue_autotune,
 )
 
+
+# tile_K of the GEMMs that read the strip, hard-coded as in quack
 _STRIP_TILE_K = 64
 
 
@@ -103,7 +105,6 @@ def rstd_scaled_exp_off_target_epi(
     }
 
 
-
 def _scaled_exp_forward(
     epi_fn: EpiMod,
     A: torch.Tensor,
@@ -143,4 +144,68 @@ def _scaled_exp_forward(
         target_scaled=target_scaled,
         off_target_sum_exp_logit=off_target_sum_exp_logit,
         zdz=zdz,
+    )
+
+
+@_kernel_op(
+    name="coda::_gemm_scaled_exp_cross_entropy_epi",
+    mutates_args=("E", "strip", "losses", "row_scale"),
+)
+@epilogue_autotune(prune_fn=_scaled_exp_prune_fn)
+def _gemm_scaled_exp_cross_entropy_epi(
+    A: torch.Tensor,
+    B: torch.Tensor,
+    E: torch.Tensor,
+    column: torch.Tensor,
+    target: torch.Tensor,
+    strip: torch.Tensor,
+    losses: torch.Tensor,
+    row_scale: torch.Tensor,
+    config: GemmConfig,
+) -> None:
+    _scaled_exp_forward(
+        epi_fn=scaled_exp_off_target_epi,
+        A=A,
+        B=B,
+        E=E,
+        column=column,
+        target=target,
+        strip=strip,
+        losses=losses,
+        row_scale=row_scale,
+        config=config,
+    )
+
+
+@_kernel_op(
+    name="coda::_gemm_rmsnorm_scaled_exp_cross_entropy_epi",
+    mutates_args=("E", "strip", "losses", "row_scale", "zdz"),
+)
+@epilogue_autotune(prune_fn=_scaled_exp_prune_fn)
+def _gemm_rmsnorm_scaled_exp_cross_entropy_epi(
+    A: torch.Tensor,
+    B: torch.Tensor,
+    rstd: torch.Tensor,
+    E: torch.Tensor,
+    column: torch.Tensor,
+    target: torch.Tensor,
+    strip: torch.Tensor,
+    losses: torch.Tensor,
+    row_scale: torch.Tensor,
+    zdz: torch.Tensor,
+    config: GemmConfig,
+) -> None:
+    _scaled_exp_forward(
+        epi_fn=rstd_scaled_exp_off_target_epi,
+        A=A,
+        B=B,
+        E=E,
+        column=column,
+        target=target,
+        strip=strip,
+        losses=losses,
+        row_scale=row_scale,
+        rstd=rstd,
+        zdz=zdz,
+        config=config,
     )
