@@ -17,6 +17,7 @@ from quack.epilogue.ops import (
     TileLoad,
 )
 
+from coda.core.ops import misc_utils
 from coda.core.ops.constants import LOG2_E
 from coda.core.gemm.functional import _sum_reduce_compiled
 from coda.core.gemm.epilogues import EpiOut, EpiValue, rstd_epi
@@ -25,6 +26,8 @@ from coda.core.gemm.gemm_interface import (
     epilogue_launch,
     epilogue_autotune,
 )
+
+_STRIP_TILE_K = 64
 
 
 _max_log2_op = MaxLog2("max_log2")
@@ -98,3 +101,46 @@ def rstd_scaled_exp_off_target_epi(
         "off_target_sum_exp_logit": (off_target_exp, logit),
         "target_logit": logit,
     }
+
+
+
+def _scaled_exp_forward(
+    epi_fn: EpiMod,
+    A: torch.Tensor,
+    B: torch.Tensor,
+    E: torch.Tensor,
+    column: torch.Tensor,
+    target: torch.Tensor,
+    strip: torch.Tensor,
+    losses: torch.Tensor,
+    row_scale: torch.Tensor,
+    config: GemmConfig,
+    rstd: torch.Tensor | None = None,
+    zdz: torch.Tensor | None = None,
+) -> None:
+    M, N = E.shape
+    assert target.dtype == torch.int32
+    assert strip.shape == (N // _STRIP_TILE_K, M)
+    n_tiles = misc_utils.ceil_div(N, config.tile_n)
+    epilogue_launch(
+        epi_fn=epi_fn,
+        A=A,
+        B=B,
+        D=E,
+        epi_args=epi_args,
+        config=config,
+    )
+    target_scaled = torch.empty(M, dtype=E.dtype, device=A.device)
+    _scaled_exp_cross_entropy_compiled(
+        max_log2=max_log2,
+        off_target_sum_exp=off_target_sum_exp,
+        target_logit=target_logit,
+        target=target,
+        tile_n=config.tile_n,
+        losses=losses,
+        row_scale=row_scale,
+        strip=strip,
+        target_scaled=target_scaled,
+        off_target_sum_exp_logit=off_target_sum_exp_logit,
+        zdz=zdz,
+    )
