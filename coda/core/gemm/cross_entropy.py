@@ -36,8 +36,10 @@ _BACKWARD_TILE_K = 64
 # quack picks the order by a vote of the ops; M-major is slower here
 class _NMajorColVecLoad(ColVecLoad):
     def epi_m_major_score(self, arg_tensor, gemm) -> int:
+        # quack's votes: a row vector (dim 1) +4, a column vector (dim 0) -1
         misc_utils.static_assert(self.dim == 0)
-        return -16
+        # cancels the +4 of column, the only row vector
+        return -4
 
 
 _max_log2_op = MaxLog2("max_log2")
