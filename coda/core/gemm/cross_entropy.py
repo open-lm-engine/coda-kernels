@@ -28,34 +28,41 @@ from coda.core.gemm.gemm_interface import (
 )
 
 
-# tile_K of the GEMMs that read the strip, hard-coded as in quack
-_STRIP_TILE_K = 64
+# tile_K of the backward GEMMs, hard-coded as in quack
+_BACKWARD_TILE_K = 64
+
+
+# a column-vector load that pins the epilogue's subtile loop to N-major
+# quack picks the order by a vote of the ops; M-major is slower here
+class _NMajorColVecLoad(ColVecLoad):
+    def epi_m_major_score(self, arg_tensor, gemm) -> int:
+        return -16
 
 
 _max_log2_op = MaxLog2("max_log2")
-_target_index_op = ColVecLoad("target")
+_target_op = _NMajorColVecLoad("target")
 
 
 @gemm_epilogue(
     ops={
         "max_log2": _max_log2_op,
         "column": RowVecLoad("column"),
-        "target_column": ColVecLoad("target_column"),
+        "target": _target_op,
     },
     prepass=_max_prepass,
     prepass_outs=("max_log2",),
     reduces={"off_target_sum_exp": ColVecReduce("off_target_sum_exp")},
-    outs={"target_logit": ColVecSelect("target_logit", idx_op=_target_index_op)},
-    extra_ops=(_max_log2_op.out("max_log2_out"), _target_index_op),
+    outs={"target_logit": ColVecSelect("target_logit", idx_op=_target_op)},
+    extra_ops=(_max_log2_op.out("max_log2_out"),),
 )
 def scaled_exp_off_target_epi(
     acc: EpiValue,
     max_log2: EpiValue,
     column: EpiValue,
-    target_column: EpiValue,
+    target: EpiValue,
 ) -> EpiOut:
     scaled = pexp2(acc * LOG2_E - max_log2)
-    off_target_mask = cutlass.select_(column == target_column, cute.Float32(0.0), cute.Float32(1.0))
+    off_target_mask = cutlass.select_(column == target, cute.Float32(0.0), cute.Float32(1.0))
     return {"D": scaled, "off_target_sum_exp": scaled * off_target_mask, "target_logit": acc}
 
 
@@ -67,7 +74,7 @@ def _rstd_max_prepass(
 
 
 _rstd_max_log2_op = MaxLog2("max_log2")
-_rstd_target_index_op = ColVecLoad("target")
+_rstd_target_op = _NMajorColVecLoad("target")
 
 
 @gemm_epilogue(
@@ -75,7 +82,7 @@ _rstd_target_index_op = ColVecLoad("target")
         "max_log2": _rstd_max_log2_op,
         "rstd": ColVecLoad("rstd"),
         "column": RowVecLoad("column"),
-        "target_column": ColVecLoad("target_column"),
+        "target": _rstd_target_op,
     },
     prepass=_rstd_max_prepass,
     prepass_outs=("max_log2",),
@@ -83,19 +90,19 @@ _rstd_target_index_op = ColVecLoad("target")
         "off_target_sum_exp": ColVecReduce("off_target_sum_exp"),
         "off_target_sum_exp_logit": ColVecReduce("off_target_sum_exp_logit", scaled=True),
     },
-    outs={"target_logit": ColVecSelect("target_logit", idx_op=_rstd_target_index_op)},
-    extra_ops=(_rstd_max_log2_op.out("max_log2_out"), _rstd_target_index_op),
+    outs={"target_logit": ColVecSelect("target_logit", idx_op=_rstd_target_op)},
+    extra_ops=(_rstd_max_log2_op.out("max_log2_out"),),
 )
 def rstd_scaled_exp_off_target_epi(
     acc: EpiValue,
     max_log2: EpiValue,
     rstd: EpiValue,
     column: EpiValue,
-    target_column: EpiValue,
+    target: EpiValue,
 ) -> EpiOut:
     logit = acc * rstd
     scaled = pexp2(logit * LOG2_E - max_log2)
-    off_target_mask = cutlass.select_(column == target_column, cute.Float32(0.0), cute.Float32(1.0))
+    off_target_mask = cutlass.select_(column == target, cute.Float32(0.0), cute.Float32(1.0))
     off_target_exp = scaled * off_target_mask
     return {
         "D": scaled,
@@ -112,17 +119,41 @@ def _scaled_exp_forward(
     E: torch.Tensor,
     column: torch.Tensor,
     target: torch.Tensor,
-    strip: torch.Tensor,
-    losses: torch.Tensor,
+    tile_scale: torch.Tensor,
     row_scale: torch.Tensor,
+    losses: torch.Tensor,
+    rstd: torch.Tensor | None,
+    zdz: torch.Tensor | None,
     config: GemmConfig,
-    rstd: torch.Tensor | None = None,
-    zdz: torch.Tensor | None = None,
 ) -> None:
+    # forward GEMM, then the reduce step
+    #   E (M, V)                scaled exponentials in bf16
+    #   tile_scale (V / 64, M)  2^(k - k_row) per row and 64 columns
+    #   row_scale (M,)          1 / sum of exponentials
+    #   target (M,)             -1 on ignored rows
+    #   column (V,)             each column's index in fp32
+    # M and V are multiples of 128; rstd and zdz are the head's, else None
     M, N = E.shape
     assert target.dtype == torch.int32
-    assert strip.shape == (N // _STRIP_TILE_K, M)
+    assert tile_scale.shape == (N // _BACKWARD_TILE_K, M)
     n_tiles = misc_utils.ceil_div(N, config.tile_n)
+    max_log2 = torch.empty((M, n_tiles), dtype=torch.float32, device=A.device)
+    off_target_sum_exp = torch.empty((M, n_tiles), dtype=torch.float32, device=A.device)
+    # zero-init: the select never writes a row whose target is -1
+    target_logit = torch.zeros(M, dtype=torch.float32, device=A.device)
+    epi_args = {
+        "max_log2": config.tile_n,
+        "column": column,
+        "off_target_sum_exp": off_target_sum_exp,
+        "max_log2_out": max_log2,
+        "target": target,
+        "target_logit": target_logit,
+    }
+    off_target_sum_exp_logit = None
+    if rstd is not None:
+        off_target_sum_exp_logit = torch.empty((M, n_tiles), dtype=torch.float32, device=A.device)
+        epi_args["rstd"] = rstd
+        epi_args["off_target_sum_exp_logit"] = off_target_sum_exp_logit
     epilogue_launch(
         epi_fn=epi_fn,
         A=A,
@@ -131,25 +162,33 @@ def _scaled_exp_forward(
         epi_args=epi_args,
         config=config,
     )
-    target_scaled = torch.empty(M, dtype=E.dtype, device=A.device)
     _scaled_exp_cross_entropy_compiled(
         max_log2=max_log2,
         off_target_sum_exp=off_target_sum_exp,
         target_logit=target_logit,
         target=target,
         tile_n=config.tile_n,
-        losses=losses,
+        E=E,
+        tile_scale=tile_scale,
         row_scale=row_scale,
-        strip=strip,
-        target_scaled=target_scaled,
+        losses=losses,
         off_target_sum_exp_logit=off_target_sum_exp_logit,
         zdz=zdz,
     )
 
 
+def _scaled_exp_prune_fn(
+    config: GemmConfig,
+    named_args: dict,
+) -> bool:
+    # whole tiles only: tile_n a multiple of 64 that divides the vocab
+    vocab_size, _ = named_args["B"].shape
+    return (config.tile_n % _BACKWARD_TILE_K == 0) and (vocab_size % config.tile_n == 0)
+
+
 @_kernel_op(
     name="coda::_gemm_scaled_exp_cross_entropy_epi",
-    mutates_args=("E", "strip", "losses", "row_scale"),
+    mutates_args=("E", "tile_scale", "row_scale", "losses"),
 )
 @epilogue_autotune(prune_fn=_scaled_exp_prune_fn)
 def _gemm_scaled_exp_cross_entropy_epi(
@@ -158,9 +197,9 @@ def _gemm_scaled_exp_cross_entropy_epi(
     E: torch.Tensor,
     column: torch.Tensor,
     target: torch.Tensor,
-    strip: torch.Tensor,
-    losses: torch.Tensor,
+    tile_scale: torch.Tensor,
     row_scale: torch.Tensor,
+    losses: torch.Tensor,
     config: GemmConfig,
 ) -> None:
     _scaled_exp_forward(
@@ -170,16 +209,18 @@ def _gemm_scaled_exp_cross_entropy_epi(
         E=E,
         column=column,
         target=target,
-        strip=strip,
-        losses=losses,
+        tile_scale=tile_scale,
         row_scale=row_scale,
+        losses=losses,
+        rstd=None,
+        zdz=None,
         config=config,
     )
 
 
 @_kernel_op(
     name="coda::_gemm_rmsnorm_scaled_exp_cross_entropy_epi",
-    mutates_args=("E", "strip", "losses", "row_scale", "zdz"),
+    mutates_args=("E", "tile_scale", "row_scale", "losses", "zdz"),
 )
 @epilogue_autotune(prune_fn=_scaled_exp_prune_fn)
 def _gemm_rmsnorm_scaled_exp_cross_entropy_epi(
@@ -189,9 +230,9 @@ def _gemm_rmsnorm_scaled_exp_cross_entropy_epi(
     E: torch.Tensor,
     column: torch.Tensor,
     target: torch.Tensor,
-    strip: torch.Tensor,
-    losses: torch.Tensor,
+    tile_scale: torch.Tensor,
     row_scale: torch.Tensor,
+    losses: torch.Tensor,
     zdz: torch.Tensor,
     config: GemmConfig,
 ) -> None:
@@ -202,9 +243,9 @@ def _gemm_rmsnorm_scaled_exp_cross_entropy_epi(
         E=E,
         column=column,
         target=target,
-        strip=strip,
-        losses=losses,
+        tile_scale=tile_scale,
         row_scale=row_scale,
+        losses=losses,
         rstd=rstd,
         zdz=zdz,
         config=config,
