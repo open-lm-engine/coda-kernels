@@ -32,11 +32,12 @@ from coda.core.gemm.gemm_interface import (
 _BACKWARD_TILE_K = 64
 
 
-
-
-
-
-
+# a column-vector load that pins the epilogue's subtile loop to N-major
+# quack picks the order by a vote of the ops; M-major is slower here
+class _NMajorColVecLoad(ColVecLoad):
+    def epi_m_major_score(self, arg_tensor, gemm) -> int:
+        misc_utils.static_assert(self.dim == 0)
+        return -16
 
 
 _max_log2_op = MaxLog2("max_log2")
