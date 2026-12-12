@@ -328,7 +328,9 @@ def _gemm_tile_scale_rows_epi(
     )
 
 
-# residual_rmsnorm_bwd_epi with a factor per row on the accumulator, and on the normed output
+# alpha_residual_rmsnorm_bwd_epi with row_grad_scale (per row) for alpha
+# normed carries row_grad_scale too: dweight's GEMM sums over the rows,
+# so the factor has to ride on one of its inputs
 @gemm_epilogue(
     outputs=("normed",),
     ops={
@@ -340,7 +342,7 @@ def _gemm_tile_scale_rows_epi(
     },
     reduces={"dweight": RowVecReduce("dweight", scaled=True)},
 )
-def rows_residual_rmsnorm_bwd_epi(
+def row_grad_scale_residual_rmsnorm_bwd_epi(
     acc: EpiValue,
     rstd: EpiValue,
     zdz: EpiValue,
@@ -352,7 +354,7 @@ def rows_residual_rmsnorm_bwd_epi(
     c_norm = pre * rstd
     return {
         "D": (y * weight - c_norm * zdz) * rstd,
-        "normed": c_norm * weight,
+        "normed": c_norm * weight * row_grad_scale,
         "dweight": (y, c_norm),
     }
 
@@ -394,7 +396,7 @@ def _gemm_tile_scale_residual_partial_rmsnorm_bwd_epi(
         tile_k=config.tile_k,
     )
     epilogue_launch(
-        epi_fn=rows_residual_rmsnorm_bwd_epi,
+        epi_fn=row_grad_scale_residual_rmsnorm_bwd_epi,
         A=operand,
         B=B,
         D=D,
