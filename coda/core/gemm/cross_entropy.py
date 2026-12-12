@@ -5,6 +5,7 @@ import cutlass.cute as cute
 from einops import rearrange, repeat
 from quack.gemm_config import GemmConfig
 from quack.epilogue.math import pexp2
+from quack.epilogue.library import identity_epi
 from quack.epilogue.scaled_exp import MaxLog2, _max_prepass
 from quack.epilogue.frontend import EpiMod, gemm_epilogue
 from quack.operand_transform import a_transform, transform_a_operand
@@ -274,6 +275,15 @@ def _lce_dw_scale(
     return x * scale
 
 
+def _tile_scale_prune_fn(
+    config: GemmConfig,
+    named_args: dict,
+) -> bool:
+    # whole tiles of A's rows
+    M, _ = named_args["A"].shape
+    return M % config.tile_m == 0
+
+
 # row_grad_scale (M,) = row_scale times the loss's scale
 @gemm_epilogue(ops={"row_grad_scale": ColVecLoad("row_grad_scale")})
 def row_grad_scale_epi(
@@ -330,7 +340,7 @@ def _gemm_tile_scale_rows_epi(
     },
     reduces={"dweight": RowVecReduce("dweight", scaled=True)},
 )
-def _residual_rmsnorm_bwd_epi(
+def rows_residual_rmsnorm_bwd_epi(
     acc: EpiValue,
     rstd: EpiValue,
     zdz: EpiValue,
@@ -405,7 +415,6 @@ def _gemm_tile_scale_residual_partial_rmsnorm_bwd_epi(
         out=dW,
         dim=0,
     )
-
 
 
 @_kernel_op(
