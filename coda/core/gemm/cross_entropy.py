@@ -253,3 +253,57 @@ def _gemm_rmsnorm_scaled_exp_cross_entropy_epi(
         zdz=zdz,
         config=config,
     )
+
+
+# multiply A by tile_scale as the mainloop loads it
+#   colvec_ktile  one value per row and 64 columns of K
+#   kvec_m64      one value per 64 rows and column of K, for the transpose
+@a_transform(vec_size=8, args={"scale": "colvec_ktile"})
+def _lce_dx_scale(
+    x: cute.TensorSSA,
+    scale: cute.TensorSSA,
+) -> cute.TensorSSA:
+    return x * scale
+
+
+@a_transform(vec_size=8, args={"scale": "kvec_m64"})
+def _lce_dw_scale(
+    x: cute.TensorSSA,
+    scale: cute.TensorSSA,
+) -> cute.TensorSSA:
+    return x * scale
+
+
+@_kernel_op(
+    name="coda::_gemm_tile_scale_rows_epi",
+    mutates_args=("D",),
+)
+@epilogue_autotune(prune_fn=_tile_scale_prune_fn)
+def _gemm_tile_scale_rows_epi(
+    A: torch.Tensor,
+    B: torch.Tensor,
+    D: torch.Tensor,
+    tile_scale: torch.Tensor,
+    row_grad_scale: torch.Tensor,
+    config: GemmConfig,
+) -> None:
+    # linear_cross_entropy's dx: D = rows * ((tile_scale * A) @ B^T)
+    #   tile_scale (K / 64, M)  one value per row and 64 columns of A
+    #   rows (M,)               one factor per row
+    config = dataclasses.replace(config, tile_k=_BACKWARD_TILE_K)
+    operand = transform_a_operand(
+        mod=_lce_dx_scale,
+        A=A,
+        values={"tile_scale": tile_scale},
+        tile_m=config.tile_m,
+        tile_k=config.tile_k,
+    )
+    epilogue_launch(
+        epi_fn=rstd_epi,
+        A=operand,
+        B=B,
+        D=D,
+        epi_args={"row_grad_scale": row_grad_scale},
+        config=config,
+        transform_a=_lce_dx_scale,
+    )
