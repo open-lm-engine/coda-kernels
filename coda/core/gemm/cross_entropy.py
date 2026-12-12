@@ -316,3 +316,126 @@ def _gemm_tile_scale_rows_epi(
         config=config,
         transform_a=_lce_dx_scale,
     )
+
+
+# residual_rmsnorm_bwd_epi with a factor per row on the accumulator, and on the normed output
+@gemm_epilogue(
+    outputs=("normed",),
+    ops={
+        "rstd": ColVecLoad("rstd"),
+        "zdz": ColVecLoad("zdz"),
+        "row_grad_scale": ColVecLoad("row_grad_scale"),
+        "weight": RowVecLoad("weight"),
+        "pre": TileLoad("pre"),
+    },
+    reduces={"dweight": RowVecReduce("dweight", scaled=True)},
+)
+def _residual_rmsnorm_bwd_epi(
+    acc: EpiValue,
+    rstd: EpiValue,
+    zdz: EpiValue,
+    row_grad_scale: EpiValue,
+    weight: EpiValue,
+    pre: EpiValue,
+) -> EpiOut:
+    y = acc * row_grad_scale
+    c_norm = pre * rstd
+    return {
+        "D": (y * weight - c_norm * zdz) * rstd,
+        "normed": c_norm * weight,
+        "dweight": (y, c_norm),
+    }
+
+
+@_kernel_op(
+    name="coda::_gemm_tile_scale_residual_partial_rmsnorm_bwd_epi",
+    mutates_args=("D", "dW", "C_out"),
+)
+@epilogue_autotune(prune_fn=_tile_scale_prune_fn)
+def _gemm_tile_scale_residual_partial_rmsnorm_bwd_epi(
+    A: torch.Tensor,
+    B: torch.Tensor,
+    D: torch.Tensor,
+    C: torch.Tensor,
+    tile_scale: torch.Tensor,
+    row_grad_scale: torch.Tensor,
+    weight: torch.Tensor,
+    rstd: torch.Tensor,
+    ZdZ: torch.Tensor,
+    dW: torch.Tensor,
+    C_out: torch.Tensor,
+    config: GemmConfig,
+) -> None:
+    # the head's dx: the block's RMSNorm-backward GEMM, reading E
+    #   tile_scale          applied to A on load
+    #   row_grad_scale (M,) row_scale times the loss's scale
+    #   C_out               the normed input times row_grad_scale,
+    #                       dweight's other operand
+    config = dataclasses.replace(config, tile_k=_BACKWARD_TILE_K)
+    M, N = D.shape
+    m_tiles = misc_utils.ceil_div(M, config.tile_m)
+    # RowVecReduce requires N-contiguous partials
+    partials = torch.empty((m_tiles, N), dtype=torch.float32, device=A.device)
+    operand = transform_a_operand(
+        mod=_lce_dx_scale,
+        A=A,
+        values={"scale": tile_scale},
+        tile_m=config.tile_m,
+        tile_k=config.tile_k,
+    )
+    epilogue_launch(
+        epi_fn=rows_residual_rmsnorm_bwd_epi,
+        A=operand,
+        B=B,
+        D=D,
+        epi_args={
+            "rstd": rstd,
+            "zdz": ZdZ,
+            "row_grad_scale": row_grad_scale,
+            "weight": weight,
+            "pre": C,
+            "normed": C_out,
+            "dweight": partials,
+        },
+        config=config,
+        transform_a=_lce_dx_scale,
+    )
+    _sum_reduce_compiled(
+        partials=partials,
+        out=dW,
+        dim=0,
+    )
+
+
+
+@_kernel_op(
+    name="coda::_gemm_tile_scale_transposed_epi",
+    mutates_args=("D",),
+)
+@epilogue_autotune(prune_fn=_tile_scale_prune_fn)
+def _gemm_tile_scale_transposed_epi(
+    A: torch.Tensor,
+    B: torch.Tensor,
+    D: torch.Tensor,
+    tile_scale: torch.Tensor,
+    config: GemmConfig,
+) -> None:
+    # dweight: D = (tile_scale * A) @ B^T, A the transpose of E
+    #   tile_scale (M / 64, K)  one value per 64 rows of A and column of K
+    config = dataclasses.replace(config, tile_k=_BACKWARD_TILE_K)
+    operand = transform_a_operand(
+        mod=_lce_dw_scale,
+        A=A,
+        values={"scale": tile_scale},
+        tile_m=config.tile_m,
+        tile_k=config.tile_k,
+    )
+    epilogue_launch(
+        epi_fn=identity_epi,
+        A=operand,
+        B=B,
+        D=D,
+        epi_args={},
+        config=config,
+        transform_a=_lce_dw_scale,
+    )
