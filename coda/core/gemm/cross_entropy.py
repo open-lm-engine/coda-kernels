@@ -20,7 +20,7 @@ from quack.epilogue.ops import (
 from coda.core.ops import misc_utils
 from coda.core.ops.constants import LOG2_E
 from coda.core.gemm.functional import _sum_reduce_compiled
-from coda.core.gemm.epilogues import EpiOut, EpiValue, rstd_epi
+from coda.core.gemm.epilogues import EpiOut, EpiValue
 from coda.core.gemm.gemm_interface import (
     _kernel_op,
     epilogue_launch,
@@ -255,9 +255,9 @@ def _gemm_rmsnorm_scaled_exp_cross_entropy_epi(
     )
 
 
-# multiply A by tile_scale as the mainloop loads it
-#   colvec_ktile  one value per row and 64 columns of K
-#   kvec_m64      one value per 64 rows and column of K, for the transpose
+# multiply A by tile_scale as the mainloop loads it, named as in quack
+#   dx  colvec_ktile  one value per row and 64 columns of K
+#   dw  kvec_m64      one value per 64 rows and column of K, for the transpose
 @a_transform(vec_size=8, args={"scale": "colvec_ktile"})
 def _lce_dx_scale(
     x: cute.TensorSSA,
@@ -274,6 +274,15 @@ def _lce_dw_scale(
     return x * scale
 
 
+# row_grad_scale (M,) = row_scale times the loss's scale
+@gemm_epilogue(ops={"row_grad_scale": ColVecLoad("row_grad_scale")})
+def row_grad_scale_epi(
+    acc: EpiValue,
+    row_grad_scale: EpiValue,
+) -> EpiOut:
+    return {"D": acc * row_grad_scale}
+
+
 @_kernel_op(
     name="coda::_gemm_tile_scale_rows_epi",
     mutates_args=("D",),
@@ -287,19 +296,19 @@ def _gemm_tile_scale_rows_epi(
     row_grad_scale: torch.Tensor,
     config: GemmConfig,
 ) -> None:
-    # linear_cross_entropy's dx: D = rows * ((tile_scale * A) @ B^T)
+    # linear_cross_entropy's dx: D = row_grad_scale * ((tile_scale * A) @ B^T)
     #   tile_scale (K / 64, M)  one value per row and 64 columns of A
-    #   rows (M,)               one factor per row
+    #   row_grad_scale (M,)     one value per row
     config = dataclasses.replace(config, tile_k=_BACKWARD_TILE_K)
     operand = transform_a_operand(
         mod=_lce_dx_scale,
         A=A,
-        values={"tile_scale": tile_scale},
+        values={"scale": tile_scale},
         tile_m=config.tile_m,
         tile_k=config.tile_k,
     )
     epilogue_launch(
-        epi_fn=rstd_epi,
+        epi_fn=row_grad_scale_epi,
         A=operand,
         B=B,
         D=D,
