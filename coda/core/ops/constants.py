@@ -1,4 +1,8 @@
 import os
+import math
+
+# log2(e): exp(x) = exp2(x * LOG2_E)
+LOG2_E = math.log2(math.e)
 
 # width of one vectorized global access; vector_size = NUM_BITS_PER_COPY // dtype.width
 NUM_BITS_PER_COPY = 128
