@@ -2,7 +2,7 @@ import torch
 import cutlass
 import dataclasses
 import cutlass.cute as cute
-from einops import rearrange, repeat
+from einops import rearrange, reduce, repeat
 from quack.gemm_config import GemmConfig
 from quack.epilogue.math import pexp2
 from quack.epilogue.library import identity_epi
@@ -114,6 +114,83 @@ def rstd_scaled_exp_off_target_epi(
         "off_target_sum_exp_logit": (off_target_exp, logit),
         "target_logit": logit,
     }
+
+
+@torch.compile(
+    fullgraph=True,
+    dynamic=False,
+)
+def _scaled_exp_cross_entropy_compiled(
+    max_log2: torch.Tensor,
+    off_target_sum_exp: torch.Tensor,
+    target_logit: torch.Tensor,
+    target: torch.Tensor,
+    tile_n: int,
+    E: torch.Tensor,
+    tile_scale: torch.Tensor,
+    row_scale: torch.Tensor,
+    losses: torch.Tensor,
+    off_target_sum_exp_logit: torch.Tensor | None,
+    zdz: torch.Tensor | None,
+) -> None:
+    # per-tile sums from the forward GEMM -> per-row outputs
+    # ignored rows (target -1) get zeros
+    # limit: breaks if a target's tile is ~80 nats below its row's max
+    kept = target >= 0
+    max_log2 = max_log2.to(dtype=torch.float64)
+    off_target_sum_exp = off_target_sum_exp.to(dtype=torch.float64)
+    target_logit = target_logit.to(dtype=torch.float64)
+
+    # each tile's scale relative to its row's max: 2^(k - k_row)
+    # (M, Tiles)
+    row_max_log2 = torch.amax(max_log2, dim=1, keepdim=True)
+    per_tile_scale = torch.exp2(max_log2 - row_max_log2)
+    row_max_log2 = rearrange(row_max_log2, "m 1 -> m")
+
+    # sums of exponentials per row: off-target, target, total
+    # (M,)
+    row_off_target_sum_exp = reduce(
+        off_target_sum_exp * per_tile_scale,
+        "m t -> m",
+        "sum",
+    )
+    row_target_exp = torch.exp2(target_logit * LOG2_E - row_max_log2)
+    row_sum_exp = row_off_target_sum_exp + row_target_exp
+
+    # loss: -log p_t
+    row_loss = torch.log1p(row_off_target_sum_exp / row_target_exp)
+    row_loss = torch.where(
+        condition=kept,
+        input=row_loss,
+        other=0.0,
+    )
+    losses.copy_(row_loss)
+
+    # row scale: 1 / total
+    inverse_sum_exp = 1.0 / row_sum_exp
+    inverse_sum_exp = torch.where(
+        condition=kept,
+        input=inverse_sum_exp,
+        other=0.0,
+    )
+    row_scale.copy_(inverse_sum_exp)
+
+    # head only: sum of logit * dlogit per row
+    if off_target_sum_exp_logit is not None:
+        off_target_sum_exp_logit = off_target_sum_exp_logit.to(dtype=torch.float64)
+        row_off_target_sum_exp_logit = reduce(
+            off_target_sum_exp_logit * per_tile_scale,
+            "m t -> m",
+            "sum",
+        )
+        row_zdz = row_off_target_sum_exp_logit - target_logit * row_off_target_sum_exp
+        row_zdz = row_zdz / row_sum_exp
+        row_zdz = torch.where(
+            condition=kept,
+            input=row_zdz,
+            other=0.0,
+        )
+        zdz.copy_(row_zdz)
 
 
 def _scaled_exp_forward(
