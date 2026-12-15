@@ -125,6 +125,7 @@ def _scaled_exp_cross_entropy_compiled(
     off_target_sum_exp: torch.Tensor,
     target_logit: torch.Tensor,
     target: torch.Tensor,
+    ignore_index: int,
     tile_n: int,
     E: torch.Tensor,
     tile_scale: torch.Tensor,
@@ -134,16 +135,17 @@ def _scaled_exp_cross_entropy_compiled(
     zdz: torch.Tensor | None,
 ) -> None:
     # per-tile sums from the forward GEMM -> per-row outputs
-    # ignored rows (target -1) get zeros
+    # ignored rows get zeros
     # limit: breaks if a target's tile is ~80 nats below its row's max
-    kept = target >= 0
+    kept = target != ignore_index
+    # fp64 for range: in fp32 a row's loss is inf above ~88 nats
     max_log2 = max_log2.to(dtype=torch.float64)
     off_target_sum_exp = off_target_sum_exp.to(dtype=torch.float64)
     target_logit = target_logit.to(dtype=torch.float64)
 
     # each tile's scale relative to its row's max: 2^(k - k_row)
     # (M, Tiles)
-    row_max_log2 = torch.amax(max_log2, dim=1, keepdim=True)
+    row_max_log2 = reduce(max_log2, "m t -> m 1", "max")
     per_tile_scale = torch.exp2(max_log2 - row_max_log2)
     row_max_log2 = rearrange(row_max_log2, "m 1 -> m")
 
@@ -192,6 +194,40 @@ def _scaled_exp_cross_entropy_compiled(
         )
         zdz.copy_(row_zdz)
 
+    # E's target entry: p_t - 1, stored as -(off-target sum)
+    # on the scale of the target's tile
+    safe_target = torch.clamp(target, min=0)
+    target_tile = safe_target // tile_n
+    target_tile = rearrange(target_tile, "m -> m 1")
+    target_max_log2 = torch.gather(
+        input=max_log2,
+        dim=1,
+        index=target_tile.to(dtype=torch.int64),
+    )
+    target_max_log2 = rearrange(target_max_log2, "m 1 -> m")
+    target_entry = -row_off_target_sum_exp * torch.exp2(row_max_log2 - target_max_log2)
+    target_entry = torch.where(
+        condition=kept,
+        input=target_entry,
+        other=0.0,
+    )
+    # ignored rows write 0 too: harmless, their row scale is 0
+    row_index = torch.arange(E.shape[0], device=E.device)
+    E.index_put_(
+        indices=(row_index, safe_target),
+        values=target_entry.to(dtype=E.dtype),
+    )
+
+    # tile_scale: each tile's scale, repeated for every 64 columns
+    # (Tiles * tile_n / 64, M)
+    per_tile_scale = per_tile_scale.to(dtype=tile_scale.dtype)
+    tile_scale_values = repeat(
+        per_tile_scale,
+        "m t -> (t r) m",
+        r=tile_n // _BACKWARD_TILE_K,
+    )
+    tile_scale.copy_(tile_scale_values)
+
 
 def _scaled_exp_forward(
     epi_fn: EpiMod,
@@ -200,6 +236,7 @@ def _scaled_exp_forward(
     E: torch.Tensor,
     column: torch.Tensor,
     target: torch.Tensor,
+    ignore_index: int,
     tile_scale: torch.Tensor,
     row_scale: torch.Tensor,
     losses: torch.Tensor,
@@ -211,7 +248,7 @@ def _scaled_exp_forward(
     #   E (M, V)                scaled exponentials in bf16
     #   tile_scale (V / 64, M)  2^(k - k_row) per row and 64 columns
     #   row_scale (M,)          1 / sum of exponentials
-    #   target (M,)             -1 on ignored rows
+    #   target (M,)             ignore_index on ignored rows
     #   column (V,)             each column's index in fp32
     # M and V are multiples of 128; rstd and zdz are the head's, else None
     M, N = E.shape
@@ -220,7 +257,7 @@ def _scaled_exp_forward(
     n_tiles = misc_utils.ceil_div(N, config.tile_n)
     max_log2 = torch.empty((M, n_tiles), dtype=torch.float32, device=A.device)
     off_target_sum_exp = torch.empty((M, n_tiles), dtype=torch.float32, device=A.device)
-    # zero-init: the select never writes a row whose target is -1
+    # zero-init: the select never writes a row whose target is negative
     target_logit = torch.zeros(M, dtype=torch.float32, device=A.device)
     epi_args = {
         "max_log2": config.tile_n,
@@ -248,6 +285,7 @@ def _scaled_exp_forward(
         off_target_sum_exp=off_target_sum_exp,
         target_logit=target_logit,
         target=target,
+        ignore_index=ignore_index,
         tile_n=config.tile_n,
         E=E,
         tile_scale=tile_scale,
@@ -278,6 +316,7 @@ def _gemm_scaled_exp_cross_entropy_epi(
     E: torch.Tensor,
     column: torch.Tensor,
     target: torch.Tensor,
+    ignore_index: int,
     tile_scale: torch.Tensor,
     row_scale: torch.Tensor,
     losses: torch.Tensor,
@@ -290,6 +329,7 @@ def _gemm_scaled_exp_cross_entropy_epi(
         E=E,
         column=column,
         target=target,
+        ignore_index=ignore_index,
         tile_scale=tile_scale,
         row_scale=row_scale,
         losses=losses,
@@ -311,6 +351,7 @@ def _gemm_rmsnorm_scaled_exp_cross_entropy_epi(
     E: torch.Tensor,
     column: torch.Tensor,
     target: torch.Tensor,
+    ignore_index: int,
     tile_scale: torch.Tensor,
     row_scale: torch.Tensor,
     losses: torch.Tensor,
@@ -324,6 +365,7 @@ def _gemm_rmsnorm_scaled_exp_cross_entropy_epi(
         E=E,
         column=column,
         target=target,
+        ignore_index=ignore_index,
         tile_scale=tile_scale,
         row_scale=row_scale,
         losses=losses,
