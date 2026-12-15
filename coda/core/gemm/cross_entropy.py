@@ -257,7 +257,7 @@ def _scaled_exp_forward(
     n_tiles = misc_utils.ceil_div(N, config.tile_n)
     max_log2 = torch.empty((M, n_tiles), dtype=torch.float32, device=A.device)
     off_target_sum_exp = torch.empty((M, n_tiles), dtype=torch.float32, device=A.device)
-    # zero-init: the select never writes a row whose target is negative
+    # zero-init: the select skips rows with a negative target (e.g. -100)
     target_logit = torch.zeros(M, dtype=torch.float32, device=A.device)
     epi_args = {
         "max_log2": config.tile_n,
