@@ -155,8 +155,8 @@ def linear_cross_entropy(
     target: torch.Tensor,
     ignore_index: int = -100,
     reduction: str = "mean",
-    fused_lse: bool = True,
 ) -> torch.Tensor:
+    # limit: breaks if a target's tile is ~80 nats below its row's max
     assert reduction in ("mean", "sum")
     assert target.dtype == torch.int32
     return LinearCrossEntropy.apply(
@@ -165,7 +165,6 @@ def linear_cross_entropy(
         target,
         ignore_index,
         reduction,
-        fused_lse,
     )
 
 
@@ -173,11 +172,22 @@ def linear_cross_entropy_forward(
     x: torch.Tensor,
     weight: torch.Tensor,
     target: torch.Tensor,
+    cross_entropy_numerics: CrossEntropyNumerics,
     ignore_index: int = -100,
     reduction: str = "mean",
 ) -> torch.Tensor:
     assert reduction in ("mean", "sum")
     assert target.dtype == torch.int32
+    # only the standard form (lse - target logit) is implemented
+    if cross_entropy_numerics != CrossEntropyNumerics.standard:
+        raise NotImplementedError
+    # the kernel does not check the target's range
+    vocab_size, _ = weight.shape
+    _assert_targets_in_range(
+        target=target,
+        ignore_index=ignore_index,
+        vocab_size=vocab_size,
+    )
     losses, _, _ = gemm_lse_select_logits(
         x,
         weight.mT,
