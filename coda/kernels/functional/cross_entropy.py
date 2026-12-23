@@ -201,3 +201,64 @@ def linear_cross_entropy_forward(
     else:
         loss = losses.sum()
     return loss
+
+
+def gemm_cross_entropy_fwd_bwd(
+    A: torch.Tensor,
+    B: torch.Tensor,
+    target: torch.Tensor,
+    ignore_index: int,
+    return_zdz: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    # cross entropy of the logits A @ B, which are stored
+    # returns per-row losses, the logits' gradient (in place) and zdz
+    assert target.dtype == torch.int32
+    _, vocab_size = B.shape
+    _assert_targets_in_range(
+        target=target,
+        ignore_index=ignore_index,
+        vocab_size=vocab_size,
+    )
+    logits, lses = gemm_lse(
+        A=A,
+        B=B,
+    )
+    losses, zdz = _cross_entropy_fwd_bwd_inplace(
+        logits=logits,
+        lses=lses,
+        target=target,
+        ignore_index=ignore_index,
+        return_zdz=return_zdz,
+    )
+    return losses, logits, zdz
+
+
+def gemm_rmsnorm_cross_entropy_fwd_bwd(
+    A: torch.Tensor,
+    B: torch.Tensor,
+    rstd: torch.Tensor,
+    target: torch.Tensor,
+    ignore_index: int,
+    return_zdz: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    # same as gemm_cross_entropy_fwd_bwd, with logits (A @ B) * rstd
+    assert target.dtype == torch.int32
+    _, vocab_size = B.shape
+    _assert_targets_in_range(
+        target=target,
+        ignore_index=ignore_index,
+        vocab_size=vocab_size,
+    )
+    logits, lses = gemm_rmsnorm_lse(
+        A=A,
+        B=B,
+        rstd=rstd,
+    )
+    losses, zdz = _cross_entropy_fwd_bwd_inplace(
+        logits=logits,
+        lses=lses,
+        target=target,
+        ignore_index=ignore_index,
+        return_zdz=return_zdz,
+    )
+    return losses, logits, zdz
