@@ -1,9 +1,34 @@
 import torch
-from quack.cross_entropy import cross_entropy_fwd
+from einops import rearrange
 from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard
 
-from coda.core.elementwise.functional import cross_entropy_fwd_bwd
-from coda.core.gemm.functional import gemm, gemm_lse, gemm_lse_select_logits, gemm_scalar_scale
+from coda.core.gemm.gemm_interface import _kernel_op
+from coda.core.elementwise.functional import _cross_entropy_fwd_bwd_inplace
+from coda.core.gemm.functional import gemm_lse, gemm_lse_select_logits, gemm_rmsnorm_lse
+from coda.core.gemm.cross_entropy import (
+    _gemm_rmsnorm_scaled_exp_cross_entropy_epi,
+    _gemm_scaled_exp_cross_entropy_epi,
+    _gemm_tile_scale_residual_partial_rmsnorm_bwd_epi,
+    _gemm_tile_scale_rows_epi,
+    _gemm_tile_scale_transposed_epi,
+)
+from coda.kernels.functional.numerics import CrossEntropyNumerics
+
+
+# rows and vocab must be multiples of this (whole tiles)
+_SIZE_MULTIPLE = 128
+
+
+def _assert_targets_in_range(
+    target: torch.Tensor,
+    ignore_index: int,
+    vocab_size: int,
+) -> None:
+    # targets must be in [0, V) or ignore_index
+    ignored = target == ignore_index
+    in_vocab = (target >= 0) & (target < vocab_size)
+    in_range = ignored | in_vocab
+    torch._assert_async(in_range.all(), "cross entropy target out of range")
 
 
 def _forward_dlogits(
@@ -156,7 +181,7 @@ def linear_cross_entropy(
     ignore_index: int = -100,
     reduction: str = "mean",
 ) -> torch.Tensor:
-    # limit: breaks if a target's tile is ~80 nats below its row's max
+    # known limit: overflows on extremely unlikely targets
     assert reduction in ("mean", "sum")
     assert target.dtype == torch.int32
     return LinearCrossEntropy.apply(
